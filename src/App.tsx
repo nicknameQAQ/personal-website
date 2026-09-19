@@ -5,9 +5,9 @@ import BorderGlow from './BorderGlow'
 import DecayCard from './DecayCard'
 
 const FitnessPage = lazy(() => import('./fitness/FitnessPage'))
+const SchedulePage = lazy(() => import('./schedule/SchedulePage'))
 
 const GITHUB_URL = 'https://github.com/nicknameQAQ'
-const HUE_URL = 'https://jwxt.hue.edu.cn/jsxsd/framework/xsMain.jsp'
 const BILIBILI_URL = 'https://www.bilibili.com/video/BV1GJ411x7h7/?spm_id_from=333.337.search-card.all.click&vd_source=576e958b1b41835af816e7211239f7ce'
 const PORTRAIT_TIPS = [
   '咦，你戳到我啦！(｡•́︿•̀｡)',
@@ -248,21 +248,6 @@ function Home() {
   )
 }
 
-function Placeholder({ page }: { page: 'fitness' | 'schedule' }) {
-  const isFitness = page === 'fitness'
-  return (
-    <section className="subpage" aria-labelledby="subpage-title">
-      <div className="shell subpage-inner">
-        <div className="subpage-meta"><span>PERSONAL JOURNAL / {isFitness ? 'FITNESS' : 'SCHEDULE'}</span><span>VOL. 001 / 2026</span></div>
-        <div className="subpage-number" aria-hidden="true">{isFitness ? '01' : '02'}<span>.</span></div>
-        <div className="subpage-content"><span className="section-label"><span className="label-square" /> {isFitness ? 'DAILY MOVE / 001' : 'CLASS NOTES / 002'}</span><h1 id="subpage-title">{isFitness ? <>健身计划<br /><em>与打卡。</em></> : <>我的课程<br /><em>时间表。</em></>}</h1><p>{isFitness ? '训练内容还在整理中。等计划准备好了，这里会记录每一次训练和坚持。' : '课表还在整理中。等你提供课程信息后，这里会变成清晰的一周视图；现在可以先去学校教务系统查看。'}</p><div className="subpage-actions"><a className="editorial-button" href="#/">返回首页 <ArrowIcon /></a>{!isFitness && <a className="editorial-button secondary" href={HUE_URL} target="_blank" rel="noopener noreferrer">打开 HUE 教务系统 <ArrowIcon diagonal /></a>}</div></div>
-        <div className="subpage-decor" aria-hidden="true"><PixelHand className="subpage-hand" /><span>WORK IN PROGRESS</span></div>
-        <div className="subpage-bottom"><span>THIS PAGE IS STILL BEING WRITTEN.</span><span>© NICKNAMEQAQ</span></div>
-      </div>
-    </section>
-  )
-}
-
 function Footer() {
   return <footer className="site-footer"><div className="shell footer-inner"><a className="footer-brand" href="#/">NICKNAMEQAQ<span>.</span></a><span>© {new Date().getFullYear()} / PERSONAL EDITION</span><a href={GITHUB_URL} target="_blank" rel="noopener noreferrer">GITHUB <ArrowIcon diagonal /></a></div></footer>
 }
@@ -312,7 +297,7 @@ function App() {
     }
   }, [page])
 
-  return <div className="site"><div className="header-slot"><Header page={page} floating={floating} /></div><main id="main-content">{page === 'home' ? <Home /> : page === 'fitness' ? <Suspense fallback={<div className="subpage shell" role="status">正在加载健身页面…</div>}><FitnessPage /></Suspense> : <Placeholder page="schedule" />}</main><Footer /></div>
+  return <div className="site"><div className="header-slot"><Header page={page} floating={floating} /></div><main id="main-content">{page === 'home' ? <Home /> : page === 'fitness' ? <Suspense fallback={<div className="subpage shell" role="status">正在加载健身页面…</div>}><FitnessPage /></Suspense> : <Suspense fallback={<div className="schedule-page shell" role="status">正在加载课表…</div>}><SchedulePage /></Suspense>}</main><Footer /></div>
 }
 
 export default App
