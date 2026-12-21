@@ -96,21 +96,15 @@ function SchedulePage() {
   return (
     <section className="schedule-page" aria-labelledby="schedule-title">
       <div className="shell schedule-shell">
-        <div className="schedule-kicker"><span>PERSONAL JOURNAL / CLASS NOTES</span><span>VOL. 002 / 2026</span></div>
-        <div className="schedule-heading">
-          <div>
-            <span className="schedule-eyebrow"><i /> CLASS NOTES / 002</span>
-            <h1 id="schedule-title">我的课程<span>时间表<em>.</em></span></h1>
-            <p>把一周的课程摊开，今天去哪里，一眼就知道。</p>
-          </div>
-          <div className="schedule-heading-mark" aria-hidden="true">02<span>/18</span></div>
-        </div>
+        <header className="schedule-heading">
+          <h1 id="schedule-title">课表<em>.</em></h1>
+          <a className="schedule-ext-link" href={HUE_URL} target="_blank" rel="noopener noreferrer">教务系统 ↗</a>
+        </header>
 
         <div className="schedule-panel">
           <div className="schedule-toolbar">
             <div className="schedule-week-copy">
-              <span>{SEMESTER.name}</span>
-              <h2>第 {String(week).padStart(2, '0')} 周 <small>/ {formatDate(weekStart)}—{formatDate(weekEnd)}</small></h2>
+              <h2>第 {week} 周 <small>{formatDate(weekStart)}—{formatDate(weekEnd)} · {weekCourses.reduce((count, course) => count + course.slots.length, 0)} 课时</small></h2>
             </div>
             <div className="schedule-controls">
               <div className="schedule-week-controls" aria-label="切换周次">
@@ -120,15 +114,13 @@ function SchedulePage() {
                 </select>
                 <button type="button" onClick={() => setWeek(value => Math.min(SEMESTER.totalWeeks, value + 1))} disabled={week === SEMESTER.totalWeeks} aria-label="下一周">→</button>
               </div>
-              {currentWeek >= 1 && currentWeek <= SEMESTER.totalWeeks && <button className="schedule-today" type="button" onClick={() => setWeek(currentWeek)} disabled={week === currentWeek}>回到本周</button>}
+              {currentWeek >= 1 && currentWeek <= SEMESTER.totalWeeks && <button className="schedule-today" type="button" onClick={() => setWeek(currentWeek)} disabled={week === currentWeek}>本周</button>}
               <div className="schedule-view-switch" role="group" aria-label="课表视图">
                 <button type="button" className={view === 'grid' ? 'is-active' : ''} aria-pressed={view === 'grid'} onClick={() => setUserView('grid')}>网格</button>
                 <button type="button" className={view === 'list' ? 'is-active' : ''} aria-pressed={view === 'list'} onClick={() => setUserView('list')}>列表</button>
               </div>
             </div>
           </div>
-
-          <div className="schedule-summary" aria-live="polite"><span><b>{String(week).padStart(2, '0')}</b> / WEEK</span><span>本周 {weekCourses.reduce((count, course) => count + course.slots.length, 0)} 个课时段</span><span>点击课程查看老师、地点与上课周次</span></div>
 
           {view === 'grid' ? (
             <div className="schedule-grid-scroll" role="region" aria-label={`第 ${week} 周课表，可横向滚动`} tabIndex={0}>
@@ -152,24 +144,28 @@ function SchedulePage() {
                 const courses = weekCourses.filter(course => course.day === dayIndex).sort((a, b) => a.slots[0] - b.slots[0])
                 return <section className={`schedule-list-day${dateKey(dateFor(week, dayIndex)) === todayKey ? ' is-today' : ''}`} key={day} aria-label={`${day}课程`}>
                   <div className="schedule-list-date"><span>{day}</span><strong>{String(dateFor(week, dayIndex).getUTCDate()).padStart(2, '0')}</strong><small>{formatDate(dateFor(week, dayIndex))}</small></div>
-                  <div className="schedule-list-courses">{courses.length ? courses.map(course => <div className="schedule-list-item" key={course.id}><div className="schedule-list-time"><strong>{course.slots.length > 1 ? `${TIME_SLOTS[course.slots[0]].time.split('–')[0]}–${TIME_SLOTS[course.slots.at(-1)!].time.split('–')[1]}` : TIME_SLOTS[course.slots[0]].time}</strong><span>{course.slots.length > 1 ? `第 1–8 节` : TIME_SLOTS[course.slots[0]].label}</span></div><CourseCard course={course} onOpen={setSelectedCourse} /></div>) : <p className="schedule-list-empty">这天没有课程，留给自己一点空白。</p>}</div>
+                  <div className="schedule-list-courses">{courses.length ? courses.map(course => <div className="schedule-list-item" key={course.id}><div className="schedule-list-time"><strong>{course.slots.length > 1 ? `${TIME_SLOTS[course.slots[0]].time.split('–')[0]}–${TIME_SLOTS[course.slots.at(-1)!].time.split('–')[1]}` : TIME_SLOTS[course.slots[0]].time}</strong><span>{course.slots.length > 1 ? `${TIME_SLOTS[course.slots[0]].label.split('–')[0]}–${TIME_SLOTS[course.slots.at(-1)!].label.replace(/^第\s*\d+–?/, '')}` : TIME_SLOTS[course.slots[0]].label}</span></div><CourseCard course={course} onOpen={setSelectedCourse} /></div>) : <p className="schedule-list-empty">无课</p>}</div>
                 </section>
               })}
             </div>
           )}
         </div>
-        <div className="schedule-footer"><span>WEEKLY NOTES / 2026—2027</span><div><a href={HUE_URL} target="_blank" rel="noopener noreferrer">学校教务系统 ↗</a><a href="#/">← 返回首页</a></div></div>
       </div>
 
-      <dialog ref={dialogRef} className="schedule-dialog" onClose={() => setSelectedCourse(null)} aria-label="课程详情">
+      <dialog
+        ref={dialogRef}
+        className="schedule-dialog"
+        onClose={() => setSelectedCourse(null)}
+        onClick={event => { if (event.target === event.currentTarget) setSelectedCourse(null) }}
+        aria-label="课程详情"
+      >
         {selectedCourse && <div className="schedule-dialog-content">
-          <div className="schedule-dialog-top"><span>COURSE DETAIL / {String(week).padStart(2, '0')}</span><button type="button" onClick={() => setSelectedCourse(null)} aria-label="关闭课程详情">×</button></div>
-          <h2>{selectedCourse.name}</h2>
+          <div className="schedule-dialog-top"><h2>{selectedCourse.name}</h2><button type="button" onClick={() => setSelectedCourse(null)} aria-label="关闭课程详情">×</button></div>
           <dl>
-            <div><dt>上课时间</dt><dd>{WEEKDAYS[selectedCourse.day]} · {selectedCourse.slots.length > 1 ? '第 1–8 节' : TIME_SLOTS[selectedCourse.slots[0]].label}<br />{selectedCourse.slots.length > 1 ? `${TIME_SLOTS[selectedCourse.slots[0]].time.split('–')[0]}–${TIME_SLOTS[selectedCourse.slots.at(-1)!].time.split('–')[1]}` : TIME_SLOTS[selectedCourse.slots[0]].time}</dd></div>
-            <div><dt>上课地点</dt><dd>{selectedCourse.location}</dd></div>
-            <div><dt>任课老师</dt><dd>{selectedCourse.teacher}</dd></div>
-            <div><dt>上课周次</dt><dd>{describeWeeks(selectedCourse.weeks)}</dd></div>
+            <div><dt>时间</dt><dd>{WEEKDAYS[selectedCourse.day]} · {selectedCourse.slots.length > 1 ? `${TIME_SLOTS[selectedCourse.slots[0]].label.split('–')[0]}–${TIME_SLOTS[selectedCourse.slots.at(-1)!].label.replace(/^第\s*\d+–?/, '')}` : TIME_SLOTS[selectedCourse.slots[0]].label}（{selectedCourse.slots.length > 1 ? `${TIME_SLOTS[selectedCourse.slots[0]].time.split('–')[0]}–${TIME_SLOTS[selectedCourse.slots.at(-1)!].time.split('–')[1]}` : TIME_SLOTS[selectedCourse.slots[0]].time}）</dd></div>
+            <div><dt>地点</dt><dd>{selectedCourse.location}</dd></div>
+            <div><dt>老师</dt><dd>{selectedCourse.teacher}</dd></div>
+            <div><dt>周次</dt><dd>{describeWeeks(selectedCourse.weeks)}</dd></div>
           </dl>
           {selectedCourse.note && <p className="schedule-dialog-note">{selectedCourse.note}</p>}
         </div>}

@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js'
+export { isConfigured, ownerId, supabase } from '../lib/supabase'
 
 export type Exercise = { id: string; name: string; sets: number }
 export type FitnessPlan = { id: string; name: string; exercises: Exercise[]; created_at: string }
@@ -10,13 +10,6 @@ export type TrainingRecord = {
   trained_on: string
   created_at: string
 }
-
-const url = import.meta.env.VITE_SUPABASE_URL
-const publishableKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
-
-export const ownerId = import.meta.env.VITE_SUPABASE_OWNER_ID as string | undefined
-export const isConfigured = Boolean(url && publishableKey)
-export const supabase = isConfigured ? createClient(url, publishableKey) : null
 
 export function beijingDate(date = new Date()): string {
   const parts = new Intl.DateTimeFormat('en-US', {
