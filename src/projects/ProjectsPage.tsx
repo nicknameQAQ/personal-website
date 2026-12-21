@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import OwnerAuthBar from '../lib/OwnerAuthBar'
+import { useAuth } from '../lib/AuthContext'
 import { isMissingTableError, supabase } from '../lib/supabase'
-import { useSiteAuth } from '../lib/useSiteAuth'
 import {
   FEATURED_WORKS,
   GITHUB_PROFILE_URL,
@@ -15,11 +14,6 @@ import {
 import './projects.css'
 
 type SortKey = 'updated' | 'stars'
-type CachePayload = {
-  savedAt: number
-  profile: GitHubProfile | null
-  repos: GitHubRepo[]
-}
 
 type WorkRow = {
   id: string
@@ -35,6 +29,12 @@ type WorkRow = {
   year: string
 }
 
+type SnapshotRow = {
+  profile: GitHubProfile | null
+  repos: GitHubRepo[] | null
+  synced_at: string | null
+}
+
 type WorkDraft = {
   id?: string
   title: string
@@ -48,23 +48,6 @@ type WorkDraft = {
   demoUrl: string
   year: string
 }
-
-const CACHE_KEY = `nq_github_cache_${GITHUB_USERNAME}_v1`
-const LOCAL_WORKS_KEY = 'nq_site_projects_v1'
-const CACHE_TTL = 10 * 60 * 1000
-
-const emptyDraft = (): WorkDraft => ({
-  title: '',
-  subtitle: 'FEATURED PROJECT',
-  kind: 'project',
-  status: '持续迭代中',
-  summary: '',
-  highlightsText: '',
-  stackText: '',
-  repoUrl: GITHUB_PROFILE_URL,
-  demoUrl: '',
-  year: String(new Date().getFullYear()),
-})
 
 function fromRow(row: WorkRow): FeaturedWork {
   return {
@@ -82,47 +65,27 @@ function fromRow(row: WorkRow): FeaturedWork {
   }
 }
 
-function loadLocalWorks(): FeaturedWork[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_WORKS_KEY)
-    if (!raw) return FEATURED_WORKS
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? (parsed as FeaturedWork[]) : FEATURED_WORKS
-  } catch {
-    return FEATURED_WORKS
-  }
-}
-
-function readCache(): CachePayload | null {
-  try {
-    const raw = window.sessionStorage.getItem(CACHE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as CachePayload
-    if (Date.now() - parsed.savedAt > CACHE_TTL) return null
-    return parsed
-  } catch {
-    return null
-  }
-}
-
-function writeCache(payload: CachePayload) {
-  try {
-    window.sessionStorage.setItem(CACHE_KEY, JSON.stringify(payload))
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
 function formatUpdatedDate(iso: string) {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   return `${date.getFullYear()}.${String(date.getMonth() + 1).padStart(2, '0')}.${String(date.getDate()).padStart(2, '0')}`
 }
 
+function formatSyncTime(iso: string) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mi = String(date.getMinutes()).padStart(2, '0')
+  return `${mm}.${dd} ${hh}:${mi}`
+}
+
 function ProjectsPage() {
-  const { isOwner } = useSiteAuth()
-  const [storageMode, setStorageMode] = useState<'cloud' | 'local'>('local')
-  const [works, setWorks] = useState<FeaturedWork[]>(loadLocalWorks)
+  const { isOwner } = useAuth()
+  const [dbReady, setDbReady] = useState(false)
+  const [snapshotTableReady, setSnapshotTableReady] = useState(false)
+  const [works, setWorks] = useState<FeaturedWork[]>([])
   const [worksLoading, setWorksLoading] = useState(Boolean(supabase))
   const [draft, setDraft] = useState<WorkDraft | null>(null)
   const [busy, setBusy] = useState(false)
@@ -130,17 +93,19 @@ function ProjectsPage() {
 
   const [profile, setProfile] = useState<GitHubProfile | null>(null)
   const [repos, setRepos] = useState<GitHubRepo[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [syncedAt, setSyncedAt] = useState<string | null>(null)
+  const [loading, setLoading] = useState(Boolean(supabase))
+  const [syncingLive, setSyncingLive] = useState(false)
   const [language, setLanguage] = useState('ALL')
   const [sortBy, setSortBy] = useState<SortKey>('updated')
   const [showForks, setShowForks] = useState(false)
 
-  const canEdit = storageMode === 'local' || isOwner
+  const canEdit = isOwner && dbReady
 
   const loadWorks = useCallback(async () => {
     if (!supabase) {
-      setStorageMode('local')
+      setDbReady(false)
+      setWorks(FEATURED_WORKS)
       setWorksLoading(false)
       return
     }
@@ -152,73 +117,115 @@ function ProjectsPage() {
 
     if (queryError) {
       if (isMissingTableError(queryError)) {
-        setStorageMode('local')
-        setWorks(loadLocalWorks())
+        setDbReady(false)
+        setWorks(FEATURED_WORKS)
       } else {
-        setStorageMode('cloud')
-        setNotice(`云端读取精选成果失败：${queryError.message}`)
+        setDbReady(true)
+        setNotice(`读取作品失败：${queryError.message}`)
       }
     } else {
-      setStorageMode('cloud')
+      setDbReady(true)
       setWorks(((data ?? []) as WorkRow[]).map(fromRow))
     }
     setWorksLoading(false)
   }, [])
 
+  const loadSnapshot = useCallback(async () => {
+    if (!supabase) {
+      setSnapshotTableReady(false)
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    const { data, error: snapError } = await supabase
+      .from('github_snapshot')
+      .select('profile, repos, synced_at')
+      .eq('username', GITHUB_USERNAME)
+      .maybeSingle()
+
+    if (snapError) {
+      if (isMissingTableError(snapError)) {
+        setSnapshotTableReady(false)
+      } else {
+        setSnapshotTableReady(true)
+        setNotice(`读取 GitHub 快照失败：${snapError.message}`)
+      }
+    } else {
+      setSnapshotTableReady(true)
+      const row = data as SnapshotRow | null
+      setProfile(row?.profile && Object.keys(row.profile).length ? row.profile : null)
+      setRepos(Array.isArray(row?.repos) ? row.repos : [])
+      setSyncedAt(row?.synced_at ?? null)
+    }
+    setLoading(false)
+  }, [])
+
   useEffect(() => {
     void loadWorks()
-  }, [loadWorks])
+    void loadSnapshot()
+  }, [loadWorks, loadSnapshot])
 
   useEffect(() => {
-    if (storageMode !== 'local') return
-    try {
-      window.localStorage.setItem(LOCAL_WORKS_KEY, JSON.stringify(works))
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [works, storageMode])
+    if (!isOwner) setDraft(null)
+  }, [isOwner])
 
-  const loadGitHub = useCallback(async (force = false) => {
-    if (!force) {
-      const cached = readCache()
-      if (cached) {
-        setProfile(cached.profile)
-        setRepos(cached.repos)
-        setError('')
-        setLoading(false)
-        return
-      }
-    }
-
-    setLoading(true)
-    setError('')
+  async function manualSyncFromBrowser() {
+    if (!isOwner || !snapshotTableReady || !supabase) return
+    setSyncingLive(true)
+    setNotice('')
     try {
       const headers = { Accept: 'application/vnd.github+json' }
       const [userRes, reposRes] = await Promise.all([
         fetch(`https://api.github.com/users/${GITHUB_USERNAME}`, { headers }),
-        fetch(`https://api.github.com/users/${GITHUB_USERNAME}/repos?sort=updated&per_page=30`, { headers }),
+        fetch(`https://api.github.com/users/${GITHUB_USERNAME}/repos?type=owner&sort=updated&per_page=50`, { headers }),
       ])
-
       if (!userRes.ok || !reposRes.ok) {
         const status = !reposRes.ok ? reposRes.status : userRes.status
-        throw new Error(status === 403 ? 'GitHub API 当前触发了频率限制，稍后再试或直接前往 GitHub 主页查看。' : `GitHub 接口返回异常（HTTP ${status}）。`)
+        throw new Error(status === 403 ? '当前 IP 触发 GitHub 限流，请在 GitHub Actions 页面手动运行定时工作流。' : `HTTP ${status}`)
       }
+      const rawProfile = (await userRes.json()) as GitHubProfile
+      const rawRepos = (await reposRes.json()) as GitHubRepo[]
+      const nextProfile: GitHubProfile = {
+        login: rawProfile.login,
+        name: rawProfile.name ?? null,
+        bio: rawProfile.bio ?? null,
+        public_repos: Number(rawProfile.public_repos ?? 0),
+        followers: Number(rawProfile.followers ?? 0),
+        following: Number(rawProfile.following ?? 0),
+        html_url: rawProfile.html_url,
+      }
+      const nextRepos: GitHubRepo[] = (Array.isArray(rawRepos) ? rawRepos : []).map(repo => ({
+        id: repo.id,
+        name: repo.name,
+        full_name: repo.full_name,
+        description: repo.description ?? null,
+        html_url: repo.html_url,
+        homepage: repo.homepage || null,
+        language: repo.language ?? null,
+        stargazers_count: Number(repo.stargazers_count ?? 0),
+        forks_count: Number(repo.forks_count ?? 0),
+        fork: Boolean(repo.fork),
+        archived: Boolean(repo.archived),
+        topics: Array.isArray(repo.topics) ? repo.topics : [],
+        pushed_at: repo.pushed_at ?? repo.updated_at,
+        updated_at: repo.updated_at,
+      }))
+      const now = new Date().toISOString()
+      const { error: upsertError } = await supabase
+        .from('github_snapshot')
+        .upsert({ username: GITHUB_USERNAME, profile: nextProfile, repos: nextRepos, synced_at: now }, { onConflict: 'username' })
 
-      const nextProfile = (await userRes.json()) as GitHubProfile
-      const nextRepos = (await reposRes.json()) as GitHubRepo[]
+      if (upsertError) throw new Error(upsertError.message)
       setProfile(nextProfile)
       setRepos(nextRepos)
-      writeCache({ savedAt: Date.now(), profile: nextProfile, repos: nextRepos })
+      setSyncedAt(now)
+      setNotice(`已同步 ${nextRepos.length} 个公开仓库到云端快照。`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '暂时无法连接 GitHub，当前展示本地收录成果。')
+      setNotice(`同步失败：${err instanceof Error ? err.message : '网络异常'}`)
     } finally {
-      setLoading(false)
+      setSyncingLive(false)
     }
-  }, [])
-
-  useEffect(() => {
-    void loadGitHub(false)
-  }, [loadGitHub])
+  }
 
   const totalStars = useMemo(() => repos.reduce((sum, repo) => sum + repo.stargazers_count, 0), [repos])
   const ownRepoCount = useMemo(() => repos.filter(repo => !repo.fork).length, [repos])
@@ -250,25 +257,21 @@ function ProjectsPage() {
       })
   }, [repos, showForks, language, sortBy])
 
-  function openEditor(work?: FeaturedWork) {
+  function openEditor(work: FeaturedWork) {
     if (!canEdit) return
-    if (work) {
-      setDraft({
-        id: work.id,
-        title: work.title,
-        subtitle: work.subtitle,
-        kind: work.kind,
-        status: work.status,
-        summary: work.summary,
-        highlightsText: work.highlights.join('\n'),
-        stackText: work.stack.join(', '),
-        repoUrl: work.repoUrl,
-        demoUrl: work.demoUrl ?? '',
-        year: work.year,
-      })
-    } else {
-      setDraft(emptyDraft())
-    }
+    setDraft({
+      id: work.id,
+      title: work.title,
+      subtitle: work.subtitle,
+      kind: work.kind,
+      status: work.status,
+      summary: work.summary,
+      highlightsText: work.highlights.join('\n'),
+      stackText: work.stack.join(', '),
+      repoUrl: work.repoUrl,
+      demoUrl: work.demoUrl ?? '',
+      year: work.year,
+    })
   }
 
   function promoteRepo(repo: GitHubRepo) {
@@ -279,20 +282,19 @@ function ProjectsPage() {
       subtitle: repo.fork ? 'FORKED EXPERIMENT' : 'GITHUB REPOSITORY',
       kind: repo.fork ? 'contribution' : 'project',
       status: repo.archived ? '已归档' : '持续维护',
-      summary: repo.description || `来自 GitHub 仓库 ${repo.full_name} 的项目成果。`,
-      highlightsText: `GitHub Stars：${repo.stargazers_count} · Forks：${repo.forks_count}`,
+      summary: repo.description || `来自 GitHub 仓库 ${repo.full_name}。`,
+      highlightsText: `Stars：${repo.stargazers_count} · Forks：${repo.forks_count}`,
       stackText: Array.from(new Set(topics)).slice(0, 6).join(', '),
       repoUrl: repo.html_url,
       demoUrl: repo.homepage ?? '',
       year: String(new Date(repo.pushed_at || repo.updated_at).getFullYear()),
     })
     document.getElementById('featured-works-title')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    setNotice(`已预填仓库「${repo.name}」信息，补充亮点后点击保存即可收录为精选成果。`)
   }
 
   async function saveDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || !canEdit) return
+    if (!draft || !canEdit || !supabase) return
     const title = draft.title.trim()
     const repoUrl = draft.repoUrl.trim()
     if (!title || !repoUrl) {
@@ -315,7 +317,7 @@ function ProjectsPage() {
       subtitle: draft.subtitle.trim() || 'FEATURED PROJECT',
       kind: draft.kind,
       status: draft.status.trim() || '已完成',
-      summary: draft.summary.trim() || '点击进入仓库查看完整实现与说明。',
+      summary: draft.summary.trim() || '点击仓库查看详情。',
       highlights,
       stack: stack.length ? stack : ['GitHub'],
       repo_url: repoUrl,
@@ -323,58 +325,31 @@ function ProjectsPage() {
       year: draft.year.trim() || String(new Date().getFullYear()),
     }
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const result = draft.id
-        ? await supabase.from('site_projects').update(dbPayload).eq('id', draft.id)
-        : await supabase.from('site_projects').insert(dbPayload)
-      setBusy(false)
-      if (result.error) {
-        setNotice(`保存失败：${result.error.message}`)
-        return
-      }
-      setDraft(null)
-      setNotice(draft.id ? `已更新成果「${title}」。` : `已收录云端成果「${title}」。`)
-      await loadWorks()
+    setBusy(true)
+    const result = draft.id
+      ? await supabase.from('site_projects').update(dbPayload).eq('id', draft.id)
+      : await supabase.from('site_projects').insert(dbPayload)
+    setBusy(false)
+
+    if (result.error) {
+      setNotice(`保存失败：${result.error.message}`)
       return
     }
-
-    const localWork: FeaturedWork = {
-      id: draft.id ?? `work-${crypto.randomUUID()}`,
-      title: dbPayload.title,
-      subtitle: dbPayload.subtitle,
-      kind: dbPayload.kind,
-      status: dbPayload.status,
-      summary: dbPayload.summary,
-      highlights: dbPayload.highlights,
-      stack: dbPayload.stack,
-      repoUrl: dbPayload.repo_url,
-      demoUrl: dbPayload.demo_url || undefined,
-      year: dbPayload.year,
-    }
-
-    if (draft.id) {
-      setWorks(prev => prev.map(item => (item.id === draft.id ? localWork : item)))
-      setNotice(`已更新成果「${title}」。`)
-    } else {
-      setWorks(prev => [localWork, ...prev])
-      setNotice(`已收录精选成果「${title}」。`)
-    }
     setDraft(null)
+    setNotice(draft.id ? `已更新「${title}」。` : `已收录「${title}」。`)
+    await loadWorks()
   }
 
   async function deleteWork(work: FeaturedWork) {
-    if (!canEdit) return
-    if (!window.confirm(`确定删除精选成果「${work.title}」吗？`)) return
+    if (!canEdit || !supabase) return
+    if (!window.confirm(`确定删除「${work.title}」吗？`)) return
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error: delError } = await supabase.from('site_projects').delete().eq('id', work.id)
-      setBusy(false)
-      if (delError) {
-        setNotice(`删除失败：${delError.message}`)
-        return
-      }
+    setBusy(true)
+    const { error: delError } = await supabase.from('site_projects').delete().eq('id', work.id)
+    setBusy(false)
+    if (delError) {
+      setNotice(`删除失败：${delError.message}`)
+      return
     }
     setWorks(prev => prev.filter(item => item.id !== work.id))
     if (draft?.id === work.id) setDraft(null)
@@ -382,7 +357,7 @@ function ProjectsPage() {
   }
 
   async function seedCloudWorks() {
-    if (storageMode !== 'cloud' || !supabase || !isOwner) return
+    if (!canEdit || !supabase) return
     setBusy(true)
     const rows = FEATURED_WORKS.map((work, index) => ({
       title: work.title,
@@ -400,10 +375,10 @@ function ProjectsPage() {
     const { error: insertError } = await supabase.from('site_projects').insert(rows)
     setBusy(false)
     if (insertError) {
-      setNotice(`导入示例成果失败：${insertError.message}`)
+      setNotice(`导入失败：${insertError.message}`)
       return
     }
-    setNotice('已将默认精选成果导入云端。')
+    setNotice('已导入默认精选成果。')
     await loadWorks()
   }
 
@@ -414,11 +389,17 @@ function ProjectsPage() {
           <h1 id="projects-title">作品集<em>.</em></h1>
           <div className="projects-hero-actions">
             <a href={GITHUB_PROFILE_URL} target="_blank" rel="noopener noreferrer">@{GITHUB_USERNAME} ↗</a>
-            <button type="button" onClick={() => void loadGitHub(true)} disabled={loading}>{loading ? '同步中…' : '刷新 ↻'}</button>
+            <button type="button" onClick={() => void loadSnapshot()} disabled={loading}>
+              {loading ? '读取中…' : '刷新 ↻'}
+            </button>
           </div>
         </header>
 
-        <OwnerAuthBar storageMode={storageMode} cloudTableHint="site_projects" />
+        {isOwner && (!dbReady || !snapshotTableReady) && (
+          <div className="projects-alert" role="status">
+            <span>请先在 Supabase SQL Editor 中执行最新的 supabase/database.sql 后刷新页面。</span>
+          </div>
+        )}
 
         {notice && (
           <div className="projects-alert" role="status">
@@ -434,27 +415,18 @@ function ProjectsPage() {
             <div><strong>{repos.length ? totalStars : '--'}</strong><span>Stars</span></div>
             <div><strong>{profile ? profile.followers : '--'}</strong><span>Followers</span></div>
           </div>
+          {syncedAt && <span className="projects-sync-time">快照更新于 {formatSyncTime(syncedAt)}</span>}
         </section>
 
         <section className="projects-section" aria-labelledby="featured-works-title">
           <div className="projects-section-heading">
             <h2 id="featured-works-title">精选成果</h2>
-            {canEdit && (
-              <button
-                type="button"
-                className="projects-add-btn"
-                onClick={() => (draft ? setDraft(null) : openEditor())}
-                disabled={busy}
-              >
-                {draft ? '收起' : '＋ 添加'}
-              </button>
-            )}
           </div>
 
           {draft && canEdit && (
             <form className="projects-editor" onSubmit={saveDraft}>
               <div className="projects-editor-head">
-                <strong>{draft.id ? '编辑精选成果' : '新建精选成果'}</strong>
+                <strong>{draft.id ? '编辑精选成果' : '收录到精选成果'}</strong>
                 <button type="button" onClick={() => setDraft(null)} aria-label="关闭表单">×</button>
               </div>
               <div className="projects-editor-grid">
@@ -469,15 +441,6 @@ function ProjectsPage() {
                   />
                 </label>
                 <label>
-                  英文副标
-                  <input
-                    value={draft.subtitle}
-                    onChange={event => setDraft({ ...draft, subtitle: event.target.value })}
-                    placeholder="例如：FULLSTACK WEB APP"
-                    maxLength={60}
-                  />
-                </label>
-                <label>
                   成果类型
                   <select
                     value={draft.kind}
@@ -489,7 +452,7 @@ function ProjectsPage() {
                   </select>
                 </label>
                 <label>
-                  当前状态 / 年份
+                  状态 / 年份
                   <div className="projects-inline-pair">
                     <input
                       value={draft.status}
@@ -506,7 +469,7 @@ function ProjectsPage() {
                   </div>
                 </label>
                 <label>
-                  仓库 / PR 链接
+                  仓库链接
                   <input
                     value={draft.repoUrl}
                     onChange={event => setDraft({ ...draft, repoUrl: event.target.value })}
@@ -515,19 +478,19 @@ function ProjectsPage() {
                   />
                 </label>
                 <label>
-                  在线演示地址（可选）
+                  在线演示（可选）
                   <input
                     value={draft.demoUrl}
                     onChange={event => setDraft({ ...draft, demoUrl: event.target.value })}
                     placeholder="https://... 或 #/"
                   />
                 </label>
-                <label className="projects-editor-wide">
-                  技术栈标签（逗号分隔）
+                <label>
+                  技术栈（逗号分隔）
                   <input
                     value={draft.stackText}
                     onChange={event => setDraft({ ...draft, stackText: event.target.value })}
-                    placeholder="React, TypeScript, Vite, Supabase"
+                    placeholder="React, TypeScript, Vite"
                   />
                 </label>
                 <label className="projects-editor-wide">
@@ -536,7 +499,7 @@ function ProjectsPage() {
                     rows={3}
                     value={draft.summary}
                     onChange={event => setDraft({ ...draft, summary: event.target.value })}
-                    placeholder="简述你解决了什么问题、做了哪些核心功能…"
+                    placeholder="简述核心功能…"
                   />
                 </label>
                 <label className="projects-editor-wide">
@@ -545,26 +508,25 @@ function ProjectsPage() {
                     rows={3}
                     value={draft.highlightsText}
                     onChange={event => setDraft({ ...draft, highlightsText: event.target.value })}
-                    placeholder={'例如：\n实现基于 RLS 的多端数据隔离\n支持移动端自适应与离线缓存'}
                   />
                 </label>
               </div>
               <div className="projects-editor-footer">
                 <button type="submit" className="projects-add-btn" disabled={busy}>
-                  {draft.id ? '保存修改 →' : '发布精选成果 →'}
+                  保存
                 </button>
               </div>
             </form>
           )}
 
           {worksLoading ? (
-            <p className="projects-empty">正在加载精选成果…</p>
+            <p className="projects-empty">加载中…</p>
           ) : works.length === 0 ? (
             <div className="projects-empty">
-              <p>还没有精选成果。</p>
-              {storageMode === 'cloud' && isOwner && (
+              <p>暂无精选成果</p>
+              {canEdit && (
                 <button type="button" className="projects-add-btn" onClick={() => void seedCloudWorks()} disabled={busy}>
-                  一键导入示例成果
+                  导入默认数据
                 </button>
               )}
             </div>
@@ -636,6 +598,17 @@ function ProjectsPage() {
                 >
                   {showForks ? '含 Fork' : '仅原创'}
                 </button>
+                {isOwner && snapshotTableReady && (
+                  <button
+                    type="button"
+                    className="projects-toggle"
+                    onClick={() => void manualSyncFromBrowser()}
+                    disabled={syncingLive}
+                    title="由当前浏览器拉取 GitHub 并覆盖云端快照"
+                  >
+                    {syncingLive ? '同步中…' : '立即同步'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -655,27 +628,28 @@ function ProjectsPage() {
             )}
 
             <div className="projects-repo-body">
-              {error && (
-                <div className="projects-notice" role="status">
-                  <span>{error}</span>
-                  <a href={GITHUB_PROFILE_URL} target="_blank" rel="noopener noreferrer">直接打开 GitHub ↗</a>
-                </div>
-              )}
-
               {loading && !repos.length ? (
-                <p className="projects-empty">正在从 GitHub 同步 @{GITHUB_USERNAME} 的公开仓库…</p>
+                <p className="projects-empty">加载中…</p>
               ) : visibleRepos.length === 0 ? (
-                <p className="projects-empty">
-                  {error
-                    ? '当前无法拉取实时仓库列表，上方「精选成果」仍可正常浏览。'
-                    : '当前筛选条件下还没有公开仓库。切换到「包含 Fork」或稍后发布新项目后会自动出现。'}
-                </p>
+                <div className="projects-empty">
+                  <p>{syncedAt ? '当前筛选下暂无仓库' : '云端快照尚未生成，等待 GitHub Actions 定时同步。'}</p>
+                  {!syncedAt && isOwner && snapshotTableReady && (
+                    <button
+                      type="button"
+                      className="projects-add-btn"
+                      onClick={() => void manualSyncFromBrowser()}
+                      disabled={syncingLive}
+                    >
+                      {syncingLive ? '同步中…' : '尝试立即同步一次'}
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="repo-grid">
                   {visibleRepos.map(repo => (
                     <article className="repo-card" key={repo.id}>
                       <div className="repo-card-top">
-                        <span className="repo-lang">{repo.language || 'TEXT / DOCS'}</span>
+                        <span className="repo-lang">{repo.language || 'TEXT'}</span>
                         <div className="repo-badges">
                           {repo.fork && <em>FORK</em>}
                           {repo.archived && <em>ARCHIVED</em>}
@@ -686,11 +660,11 @@ function ProjectsPage() {
                           {repo.name} <span>↗</span>
                         </a>
                       </h3>
-                      <p>{repo.description || '暂无仓库简介，点击进入 GitHub 查看源码与 README。'}</p>
+                      <p>{repo.description || '暂无简介'}</p>
                       <div className="repo-card-bottom">
                         <span>★ {repo.stargazers_count}</span>
                         <span>⑂ {repo.forks_count}</span>
-                        <span>更新于 {formatUpdatedDate(repo.pushed_at || repo.updated_at)}</span>
+                        <span>{formatUpdatedDate(repo.pushed_at || repo.updated_at)}</span>
                         {repo.homepage && (
                           <a className="repo-demo" href={repo.homepage} target="_blank" rel="noopener noreferrer">
                             预览 ↗

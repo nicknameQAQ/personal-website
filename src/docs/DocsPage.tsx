@@ -1,14 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import OwnerAuthBar from '../lib/OwnerAuthBar'
+import { useAuth } from '../lib/AuthContext'
 import { isMissingTableError, supabase } from '../lib/supabase'
-import { useSiteAuth } from '../lib/useSiteAuth'
 import { DEFAULT_FOLDERS, EXTERNAL_DOCS_URL, INITIAL_DOCS, type StudyDoc } from './data'
 import { extractHeadings, MarkdownView, toggleChecklistLine } from './markdown'
 import './docs.css'
-
-const LOCAL_DOCS_KEY = 'nq_study_docs_v1'
-const LOCAL_FOLDERS_KEY = 'nq_study_folders_v1'
 
 type EditView = 'edit' | 'split' | 'preview'
 
@@ -18,29 +14,6 @@ type DocDraft = {
   folder: string
   tagsText: string
   content: string
-}
-
-function loadLocalDocs(): StudyDoc[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_DOCS_KEY)
-    if (!raw) return INITIAL_DOCS
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed as StudyDoc[]
-    return INITIAL_DOCS
-  } catch {
-    return INITIAL_DOCS
-  }
-}
-
-function loadLocalFolders(): string[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_FOLDERS_KEY)
-    if (!raw) return DEFAULT_FOLDERS
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())) : DEFAULT_FOLDERS
-  } catch {
-    return DEFAULT_FOLDERS
-  }
 }
 
 function formatTime(iso: string) {
@@ -58,11 +31,11 @@ function countChars(text: string) {
 }
 
 function DocsPage() {
-  const { isOwner } = useSiteAuth()
-  const [storageMode, setStorageMode] = useState<'cloud' | 'local'>('local')
-  const [docs, setDocs] = useState<StudyDoc[]>(loadLocalDocs)
-  const [extraFolders, setExtraFolders] = useState<string[]>(loadLocalFolders)
-  const [activeId, setActiveId] = useState<string>(() => loadLocalDocs()[0]?.id ?? '')
+  const { isOwner } = useAuth()
+  const [dbReady, setDbReady] = useState(false)
+  const [docs, setDocs] = useState<StudyDoc[]>([])
+  const [extraFolders, setExtraFolders] = useState<string[]>([])
+  const [activeId, setActiveId] = useState('')
   const [search, setSearch] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(Boolean(supabase))
@@ -77,11 +50,13 @@ function DocsPage() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const canEdit = storageMode === 'local' || isOwner
+  const canEdit = isOwner && dbReady
 
   const loadFromCloud = useCallback(async () => {
     if (!supabase) {
-      setStorageMode('local')
+      setDbReady(false)
+      setDocs(INITIAL_DOCS)
+      setActiveId(INITIAL_DOCS[0]?.id ?? '')
       setLoading(false)
       return
     }
@@ -93,14 +68,15 @@ function DocsPage() {
 
     if (error) {
       if (isMissingTableError(error)) {
-        setStorageMode('local')
-        setDocs(loadLocalDocs())
+        setDbReady(false)
+        setDocs(INITIAL_DOCS)
+        setActiveId(prev => prev || INITIAL_DOCS[0]?.id || '')
       } else {
-        setStorageMode('cloud')
-        setNotice(`云端读取失败：${error.message}`)
+        setDbReady(true)
+        setNotice(`读取失败：${error.message}`)
       }
     } else {
-      setStorageMode('cloud')
+      setDbReady(true)
       const rows = (data ?? []) as StudyDoc[]
       setDocs(rows)
       setActiveId(prev => (rows.some(item => item.id === prev) ? prev : (rows[0]?.id ?? '')))
@@ -113,21 +89,11 @@ function DocsPage() {
   }, [loadFromCloud])
 
   useEffect(() => {
-    if (storageMode !== 'local') return
-    try {
-      window.localStorage.setItem(LOCAL_DOCS_KEY, JSON.stringify(docs))
-    } catch {
-      // ignore storage errors
+    if (!isOwner) {
+      setDraft(null)
+      setNewFolderOpen(false)
     }
-  }, [docs, storageMode])
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LOCAL_FOLDERS_KEY, JSON.stringify(extraFolders))
-    } catch {
-      // ignore storage errors
-    }
-  }, [extraFolders])
+  }, [isOwner])
 
   const folders = useMemo(() => {
     const set = new Set<string>([...DEFAULT_FOLDERS, ...extraFolders])
@@ -160,7 +126,7 @@ function DocsPage() {
 
   function selectDoc(id: string) {
     if (draft && draft.id !== id) {
-      if (!window.confirm('当前有未保存的编辑内容，确定切换文档并放弃修改吗？')) return
+      if (!window.confirm('当前有未保存修改，确定切换文档？')) return
       setDraft(null)
     }
     setActiveId(id)
@@ -179,59 +145,41 @@ function DocsPage() {
   }
 
   async function createDoc(targetFolder?: string, preset?: { title: string; content: string; tags?: string[] }) {
-    if (!canEdit) return
-    if (draft && !window.confirm('当前有未保存的编辑内容，确定新建文档并放弃当前修改吗？')) return
+    if (!canEdit || !supabase) return
+    if (draft && !window.confirm('当前有未保存修改，确定新建文档？')) return
 
     const folder = targetFolder || activeDoc?.folder || folders[0] || '课程笔记'
     const now = new Date().toISOString()
-    const title = preset?.title || '未命名学习文档'
+    const title = preset?.title || '未命名文档'
     const content =
       preset?.content ??
-      `> [!NOTE] 文档摘要\n> 在这里写下这篇笔记的核心目标或结论。\n\n## 核心笔记\n\n- 要点一\n- 要点二\n\n## 待办跟进\n\n- [ ] 补充示例与复盘`
+      `> [!NOTE] 摘要\n> 在这里写下核心结论。\n\n## 正文\n\n- 要点一\n\n## 待办\n\n- [ ] 跟进事项`
     const tags = preset?.tags ?? [folder]
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { data, error } = await supabase
-        .from('study_docs')
-        .insert({ folder, title, content, tags, starred: false, updated_at: now })
-        .select('*')
-        .single()
-      setBusy(false)
-      if (error || !data) {
-        setNotice(`新建失败：${error?.message ?? '未知错误'}`)
-        return
-      }
-      const created = data as StudyDoc
-      setDocs(prev => [created, ...prev])
-      setActiveId(created.id)
-      startEdit(created)
-      setNotice('已新建云端文档。')
+    setBusy(true)
+    const { data, error } = await supabase
+      .from('study_docs')
+      .insert({ folder, title, content, tags, starred: false, updated_at: now })
+      .select('*')
+      .single()
+    setBusy(false)
+
+    if (error || !data) {
+      setNotice(`新建失败：${error?.message ?? '未知错误'}`)
       return
     }
-
-    const created: StudyDoc = {
-      id: `doc-${crypto.randomUUID()}`,
-      folder,
-      title,
-      content,
-      tags,
-      starred: false,
-      updated_at: now,
-      created_at: now,
-    }
+    const created = data as StudyDoc
     setDocs(prev => [created, ...prev])
     setActiveId(created.id)
     startEdit(created)
-    setNotice('已新建文档，直接开始编写吧。')
   }
 
   const saveDraft = useCallback(async () => {
-    if (!draft || !canEdit) return
+    if (!draft || !canEdit || !supabase) return
     const title = draft.title.trim()
     const folder = draft.folder.trim() || '课程笔记'
     if (!title) {
-      setNotice('文档标题不能为空。')
+      setNotice('标题不能为空。')
       return
     }
     const tags = draft.tagsText
@@ -241,17 +189,15 @@ function DocsPage() {
       .slice(0, 6)
     const updated_at = new Date().toISOString()
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error } = await supabase
-        .from('study_docs')
-        .update({ title, folder, tags, content: draft.content, updated_at })
-        .eq('id', draft.id)
-      setBusy(false)
-      if (error) {
-        setNotice(`保存失败：${error.message}`)
-        return
-      }
+    setBusy(true)
+    const { error } = await supabase
+      .from('study_docs')
+      .update({ title, folder, tags, content: draft.content, updated_at })
+      .eq('id', draft.id)
+    setBusy(false)
+    if (error) {
+      setNotice(`保存失败：${error.message}`)
+      return
     }
 
     setDocs(prev =>
@@ -263,8 +209,8 @@ function DocsPage() {
       setExtraFolders(prev => [...prev, folder])
     }
     setDraft(null)
-    setNotice('文档已保存。')
-  }, [canEdit, draft, extraFolders, storageMode])
+    setNotice('已保存。')
+  }, [canEdit, draft, extraFolders])
 
   useEffect(() => {
     if (!draft) return
@@ -279,72 +225,60 @@ function DocsPage() {
   }, [draft, saveDraft])
 
   async function toggleStar(doc: StudyDoc) {
-    if (!canEdit) return
+    if (!canEdit || !supabase) return
     const nextStar = !doc.starred
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error } = await supabase
-        .from('study_docs')
-        .update({ starred: nextStar })
-        .eq('id', doc.id)
-      setBusy(false)
-      if (error) {
-        setNotice(`操作失败：${error.message}`)
-        return
-      }
+    setBusy(true)
+    const { error } = await supabase.from('study_docs').update({ starred: nextStar }).eq('id', doc.id)
+    setBusy(false)
+    if (error) {
+      setNotice(`操作失败：${error.message}`)
+      return
     }
     setDocs(prev => prev.map(item => (item.id === doc.id ? { ...item, starred: nextStar } : item)))
   }
 
   async function toggleTask(doc: StudyDoc, lineIndex: number) {
-    if (!canEdit) return
+    if (!canEdit || !supabase) return
     const nextContent = toggleChecklistLine(doc.content, lineIndex)
     const updated_at = new Date().toISOString()
-    if (storageMode === 'cloud' && supabase) {
-      const { error } = await supabase
-        .from('study_docs')
-        .update({ content: nextContent, updated_at })
-        .eq('id', doc.id)
-      if (error) {
-        setNotice(`更新清单失败：${error.message}`)
-        return
-      }
+    const { error } = await supabase.from('study_docs').update({ content: nextContent, updated_at }).eq('id', doc.id)
+    if (error) {
+      setNotice(`更新失败：${error.message}`)
+      return
     }
     setDocs(prev => prev.map(item => (item.id === doc.id ? { ...item, content: nextContent, updated_at } : item)))
   }
 
   async function deleteDoc(doc: StudyDoc) {
-    if (!canEdit) return
-    if (!window.confirm(`确定删除文档「${doc.title}」吗？此操作无法撤销。`)) return
+    if (!canEdit || !supabase) return
+    if (!window.confirm(`确定删除「${doc.title}」吗？`)) return
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error } = await supabase.from('study_docs').delete().eq('id', doc.id)
-      setBusy(false)
-      if (error) {
-        setNotice(`删除失败：${error.message}`)
-        return
-      }
+    setBusy(true)
+    const { error } = await supabase.from('study_docs').delete().eq('id', doc.id)
+    setBusy(false)
+    if (error) {
+      setNotice(`删除失败：${error.message}`)
+      return
     }
 
     const remaining = docs.filter(item => item.id !== doc.id)
     setDocs(remaining)
     if (draft?.id === doc.id) setDraft(null)
     if (activeId === doc.id) setActiveId(remaining[0]?.id ?? '')
-    setNotice(`已删除文档「${doc.title}」。`)
+    setNotice(`已删除「${doc.title}」。`)
   }
 
   async function seedCloudDocs() {
-    if (storageMode !== 'cloud' || !supabase || !isOwner) return
+    if (!canEdit || !supabase) return
     setBusy(true)
     const payload = INITIAL_DOCS.map(({ id: _ignored, ...rest }) => rest)
     const { error } = await supabase.from('study_docs').insert(payload)
     setBusy(false)
     if (error) {
-      setNotice(`导入示例文档失败：${error.message}`)
+      setNotice(`导入失败：${error.message}`)
       return
     }
-    setNotice('已将示例学习文档导入云端知识库。')
+    setNotice('已导入默认学习文档。')
     await loadFromCloud()
   }
 
@@ -356,7 +290,6 @@ function DocsPage() {
     }
     setNewFolderName('')
     setNewFolderOpen(false)
-    setNotice(`目录「${clean}」已创建。`)
   }
 
   function insertSnippet(before: string, after = '', placeholder = '') {
@@ -387,7 +320,7 @@ function DocsPage() {
   function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file) return
+    if (!file || !canEdit) return
     const reader = new FileReader()
     reader.onload = () => {
       const raw = typeof reader.result === 'string' ? reader.result : ''
@@ -398,7 +331,7 @@ function DocsPage() {
         title = lines[0].replace(/^#\s+/, '').trim() || title
         body = lines.slice(1).join('\n').trimStart()
       }
-      void createDoc(activeDoc?.folder, { title, content: body, tags: ['导入文档'] })
+      void createDoc(activeDoc?.folder, { title, content: body, tags: ['导入'] })
     }
     reader.readAsText(file)
   }
@@ -417,19 +350,18 @@ function DocsPage() {
       <div className="shell docs-shell">
         <header className="docs-hero">
           <h1 id="docs-title">学习文档<em>.</em></h1>
+          {EXTERNAL_DOCS_URL && (
+            <a className="docs-ext-link" href={EXTERNAL_DOCS_URL} target="_blank" rel="noopener noreferrer">
+              飞书空间 ↗
+            </a>
+          )}
         </header>
 
-        <OwnerAuthBar
-          storageMode={storageMode}
-          cloudTableHint="study_docs"
-          extraAction={
-            EXTERNAL_DOCS_URL ? (
-              <a className="owner-bar-link" href={EXTERNAL_DOCS_URL} target="_blank" rel="noopener noreferrer">
-                飞书空间 ↗
-              </a>
-            ) : undefined
-          }
-        />
+        {isOwner && !dbReady && (
+          <div className="docs-alert" role="status">
+            <span>数据库表尚未初始化，请在 Supabase SQL Editor 中执行 supabase/database.sql 后刷新。</span>
+          </div>
+        )}
 
         {notice && (
           <div className="docs-alert" role="status">
@@ -496,14 +428,14 @@ function DocsPage() {
                   type="search"
                   value={search}
                   onChange={event => setSearch(event.target.value)}
-                  placeholder="搜索标题、标签或正文…"
+                  placeholder="搜索文档…"
                   aria-label="搜索学习文档"
                 />
               </div>
 
               {starredDocs.length > 0 && (
                 <div className="docs-group">
-                  <div className="docs-group-label">★ 置顶常用</div>
+                  <div className="docs-group-label">★ 置顶</div>
                   <ul className="docs-tree-list">
                     {starredDocs.map(doc => (
                       <li key={`star-${doc.id}`}>
@@ -534,7 +466,7 @@ function DocsPage() {
                   <input
                     value={newFolderName}
                     onChange={event => setNewFolderName(event.target.value)}
-                    placeholder="输入新目录名…"
+                    placeholder="目录名…"
                     maxLength={40}
                     onKeyDown={event => {
                       if (event.key === 'Enter') {
@@ -578,7 +510,7 @@ function DocsPage() {
                     {!isClosed && (
                       <ul className="docs-tree-list">
                         {items.length === 0 ? (
-                          <li className="docs-tree-empty">暂无文档</li>
+                          <li className="docs-tree-empty">暂无</li>
                         ) : (
                           items.map(doc => (
                             <li key={doc.id}>
@@ -602,22 +534,20 @@ function DocsPage() {
 
             <div className="docs-main">
               {loading ? (
-                <div className="docs-empty-pane">正在同步知识库文档…</div>
+                <div className="docs-empty-pane">加载中…</div>
               ) : !activeDoc ? (
                 <div className="docs-empty-pane">
-                  <p>知识库目前还没有文档。</p>
-                  <div className="docs-empty-actions">
-                    {canEdit && (
+                  <p>暂无文档</p>
+                  {canEdit && (
+                    <div className="docs-empty-actions">
                       <button type="button" className="docs-primary" onClick={() => void createDoc()}>
-                        ＋ 新建第一篇文档
+                        ＋ 新建文档
                       </button>
-                    )}
-                    {storageMode === 'cloud' && isOwner && (
                       <button type="button" className="docs-outline" onClick={() => void seedCloudDocs()} disabled={busy}>
-                        一键导入示例笔记
+                        导入默认文档
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               ) : isEditingCurrent && draft ? (
                 <div className="docs-editor-pane">
@@ -627,7 +557,7 @@ function DocsPage() {
                       value={draft.title}
                       maxLength={120}
                       onChange={event => setDraft({ ...draft, title: event.target.value })}
-                      placeholder="输入文档标题…"
+                      placeholder="文档标题…"
                     />
                     <div className="docs-meta-fields">
                       <label>
@@ -643,12 +573,12 @@ function DocsPage() {
                         </datalist>
                       </label>
                       <label>
-                        标签（空格或逗号分隔）
+                        标签
                         <input
                           value={draft.tagsText}
                           maxLength={80}
                           onChange={event => setDraft({ ...draft, tagsText: event.target.value })}
-                          placeholder="例如：计网 复习提纲"
+                          placeholder="空格或逗号分隔"
                         />
                       </label>
                       <div className="docs-view-switch" role="group" aria-label="编辑视图模式">
@@ -660,13 +590,13 @@ function DocsPage() {
                   </div>
 
                   <div className="docs-block-toolbar" role="toolbar" aria-label="插入内容块">
-                    <button type="button" onClick={() => insertSnippet('\n## ', '\n', '二级标题')}>H2 标题</button>
-                    <button type="button" onClick={() => insertSnippet('\n### ', '\n', '三级小节')}>H3 小节</button>
-                    <button type="button" onClick={() => insertSnippet('**', '**', '加粗重点')}>B 加粗</button>
+                    <button type="button" onClick={() => insertSnippet('\n## ', '\n', '二级标题')}>H2</button>
+                    <button type="button" onClick={() => insertSnippet('\n### ', '\n', '三级小节')}>H3</button>
+                    <button type="button" onClick={() => insertSnippet('**', '**', '加粗')}>B</button>
                     <button type="button" onClick={() => insertSnippet('`', '`', 'code')}>行内代码</button>
-                    <button type="button" onClick={() => insertSnippet('\n- [ ] ', '\n', '待办事项')}>❏ 待办</button>
-                    <button type="button" onClick={() => insertSnippet('\n> [!TIP] 提示标题\n> ', '\n', '这里写重点提示内容')}>提示块</button>
-                    <button type="button" onClick={() => insertSnippet('\n```ts\n', '\n```\n', '// 在这里粘贴代码')}>&lt;/&gt; 代码块</button>
+                    <button type="button" onClick={() => insertSnippet('\n- [ ] ', '\n', '待办事项')}>待办</button>
+                    <button type="button" onClick={() => insertSnippet('\n> [!TIP] 提示\n> ', '\n', '内容')}>提示块</button>
+                    <button type="button" onClick={() => insertSnippet('\n```ts\n', '\n```\n', '// code')}>代码块</button>
                     <button type="button" onClick={() => insertSnippet('\n| 列一 | 列二 |\n| --- | --- |\n| 内容 | 内容 |\n')}>表格</button>
                     <button type="button" onClick={() => insertSnippet('\n---\n')}>分割线</button>
                   </div>
@@ -678,7 +608,7 @@ function DocsPage() {
                         className="docs-textarea"
                         value={draft.content}
                         onChange={event => setDraft({ ...draft, content: event.target.value })}
-                        placeholder="使用 Markdown 或上方快捷按钮开始编写学习笔记…"
+                        placeholder="Markdown 正文…"
                       />
                     )}
                     {editView !== 'edit' && (
@@ -693,21 +623,19 @@ function DocsPage() {
                   <div className="docs-sheet-meta">
                     <div>
                       <span className="docs-sheet-folder">{activeDoc.folder}</span>
-                      <span>更新于 {formatTime(activeDoc.updated_at)}</span>
-                      <span>{charCount} 字 · 约 {readMinutes} 分钟阅读</span>
+                      <span>{formatTime(activeDoc.updated_at)}</span>
+                      <span>{charCount} 字 · {readMinutes} 分钟</span>
                     </div>
-                    <div className="docs-sheet-ops">
-                      {canEdit && (
-                        <>
-                          <button type="button" onClick={() => void toggleStar(activeDoc)}>
-                            {activeDoc.starred ? '★ 已置顶' : '☆ 置顶'}
-                          </button>
-                          <button type="button" className="is-danger" onClick={() => void deleteDoc(activeDoc)} disabled={busy}>
-                            删除
-                          </button>
-                        </>
-                      )}
-                    </div>
+                    {canEdit && (
+                      <div className="docs-sheet-ops">
+                        <button type="button" onClick={() => void toggleStar(activeDoc)}>
+                          {activeDoc.starred ? '★ 已置顶' : '☆ 置顶'}
+                        </button>
+                        <button type="button" className="is-danger" onClick={() => void deleteDoc(activeDoc)} disabled={busy}>
+                          删除
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <h2 className="docs-sheet-title">{activeDoc.title}</h2>

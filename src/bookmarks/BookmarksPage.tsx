@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, CSSProperties, FormEvent } from 'react'
-import OwnerAuthBar from '../lib/OwnerAuthBar'
+import { useAuth } from '../lib/AuthContext'
 import { isMissingTableError, supabase } from '../lib/supabase'
-import { useSiteAuth } from '../lib/useSiteAuth'
 import {
   BOOKMARK_CATEGORIES,
   DEFAULT_BOOKMARKS,
@@ -10,8 +9,6 @@ import {
   type BookmarkItem,
 } from './data'
 import './bookmarks.css'
-
-const LOCAL_BOOKMARKS_KEY = 'nq_site_bookmarks_v2'
 
 type BookmarkDraft = {
   id?: string
@@ -32,18 +29,6 @@ const emptyDraft = (): BookmarkDraft => ({
   pinned: false,
 })
 
-function loadLocalBookmarks(): BookmarkItem[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_BOOKMARKS_KEY)
-    if (!raw) return DEFAULT_BOOKMARKS
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) return parsed as BookmarkItem[]
-    return DEFAULT_BOOKMARKS
-  } catch {
-    return DEFAULT_BOOKMARKS
-  }
-}
-
 function getHostname(url: string) {
   try {
     return new URL(url).hostname.replace(/^www\./, '')
@@ -63,9 +48,9 @@ function isValidCategory(value: unknown): value is BookmarkCategoryId {
 }
 
 function BookmarksPage() {
-  const { isOwner } = useSiteAuth()
-  const [storageMode, setStorageMode] = useState<'cloud' | 'local'>('local')
-  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(loadLocalBookmarks)
+  const { isOwner } = useAuth()
+  const [dbReady, setDbReady] = useState(false)
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([])
   const [loading, setLoading] = useState(Boolean(supabase))
   const [busy, setBusy] = useState(false)
   const [category, setCategory] = useState<'all' | BookmarkCategoryId>('all')
@@ -74,11 +59,12 @@ function BookmarksPage() {
   const [notice, setNotice] = useState('')
 
   const importInputRef = useRef<HTMLInputElement>(null)
-  const canEdit = storageMode === 'local' || isOwner
+  const canEdit = isOwner && dbReady
 
   const loadFromCloud = useCallback(async () => {
     if (!supabase) {
-      setStorageMode('local')
+      setDbReady(false)
+      setBookmarks(DEFAULT_BOOKMARKS)
       setLoading(false)
       return
     }
@@ -90,14 +76,14 @@ function BookmarksPage() {
 
     if (error) {
       if (isMissingTableError(error)) {
-        setStorageMode('local')
-        setBookmarks(loadLocalBookmarks())
+        setDbReady(false)
+        setBookmarks(DEFAULT_BOOKMARKS)
       } else {
-        setStorageMode('cloud')
-        setNotice(`云端读取失败：${error.message}`)
+        setDbReady(true)
+        setNotice(`读取失败：${error.message}`)
       }
     } else {
-      setStorageMode('cloud')
+      setDbReady(true)
       setBookmarks((data ?? []) as BookmarkItem[])
     }
     setLoading(false)
@@ -108,13 +94,8 @@ function BookmarksPage() {
   }, [loadFromCloud])
 
   useEffect(() => {
-    if (storageMode !== 'local') return
-    try {
-      window.localStorage.setItem(LOCAL_BOOKMARKS_KEY, JSON.stringify(bookmarks))
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [bookmarks, storageMode])
+    if (!isOwner) setDraft(null)
+  }, [isOwner])
 
   const categoryMap = useMemo(
     () =>
@@ -160,7 +141,7 @@ function BookmarksPage() {
 
   async function saveDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || !canEdit) return
+    if (!draft || !canEdit || !supabase) return
     const cleanName = draft.name.trim()
     const cleanUrl = normalizeUrl(draft.url)
     if (!cleanName || !cleanUrl) {
@@ -181,60 +162,44 @@ function BookmarksPage() {
       pinned: draft.pinned,
     }
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const result = draft.id
-        ? await supabase.from('site_bookmarks').update(payload).eq('id', draft.id)
-        : await supabase.from('site_bookmarks').insert(payload)
-      setBusy(false)
-      if (result.error) {
-        setNotice(`保存失败：${result.error.message}`)
-        return
-      }
-      setDraft(null)
-      setNotice(draft.id ? `已更新「${cleanName}」。` : `已添加到云端收藏夹：「${cleanName}」。`)
-      await loadFromCloud()
+    setBusy(true)
+    const result = draft.id
+      ? await supabase.from('site_bookmarks').update(payload).eq('id', draft.id)
+      : await supabase.from('site_bookmarks').insert(payload)
+    setBusy(false)
+
+    if (result.error) {
+      setNotice(`保存失败：${result.error.message}`)
       return
     }
-
-    if (draft.id) {
-      setBookmarks(prev => prev.map(item => (item.id === draft.id ? { ...item, ...payload } : item)))
-      setNotice(`已更新「${cleanName}」。`)
-    } else {
-      const created: BookmarkItem = { id: `bm-${crypto.randomUUID()}`, ...payload }
-      setBookmarks(prev => [created, ...prev])
-      setNotice(`已添加到收藏夹：「${cleanName}」。`)
-    }
     setDraft(null)
+    setNotice(draft.id ? `已更新「${cleanName}」。` : `已添加「${cleanName}」。`)
+    await loadFromCloud()
   }
 
   async function togglePin(item: BookmarkItem) {
-    if (!canEdit) return
+    if (!canEdit || !supabase) return
     const nextPinned = !item.pinned
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error } = await supabase.from('site_bookmarks').update({ pinned: nextPinned }).eq('id', item.id)
-      setBusy(false)
-      if (error) {
-        setNotice(`更新置顶失败：${error.message}`)
-        return
-      }
+    setBusy(true)
+    const { error } = await supabase.from('site_bookmarks').update({ pinned: nextPinned }).eq('id', item.id)
+    setBusy(false)
+    if (error) {
+      setNotice(`更新置顶失败：${error.message}`)
+      return
     }
     setBookmarks(prev => prev.map(entry => (entry.id === item.id ? { ...entry, pinned: nextPinned } : entry)))
   }
 
   async function deleteBookmark(item: BookmarkItem) {
-    if (!canEdit) return
-    if (!window.confirm(`确定删除收藏「${item.name}」吗？`)) return
+    if (!canEdit || !supabase) return
+    if (!window.confirm(`确定删除「${item.name}」吗？`)) return
 
-    if (storageMode === 'cloud' && supabase) {
-      setBusy(true)
-      const { error } = await supabase.from('site_bookmarks').delete().eq('id', item.id)
-      setBusy(false)
-      if (error) {
-        setNotice(`删除失败：${error.message}`)
-        return
-      }
+    setBusy(true)
+    const { error } = await supabase.from('site_bookmarks').delete().eq('id', item.id)
+    setBusy(false)
+    if (error) {
+      setNotice(`删除失败：${error.message}`)
+      return
     }
     setBookmarks(prev => prev.filter(entry => entry.id !== item.id))
     if (draft?.id === item.id) setDraft(null)
@@ -242,16 +207,16 @@ function BookmarksPage() {
   }
 
   async function seedCloudBookmarks() {
-    if (storageMode !== 'cloud' || !supabase || !isOwner) return
+    if (!canEdit || !supabase) return
     setBusy(true)
     const rows = DEFAULT_BOOKMARKS.map(({ id: _ignored, isCustom: _c, ...rest }) => rest)
     const { error } = await supabase.from('site_bookmarks').insert(rows)
     setBusy(false)
     if (error) {
-      setNotice(`导入默认收藏失败：${error.message}`)
+      setNotice(`导入失败：${error.message}`)
       return
     }
-    setNotice('已将默认常用网站导入云端收藏夹。')
+    setNotice('已导入默认常用网站。')
     await loadFromCloud()
   }
 
@@ -264,13 +229,13 @@ function BookmarksPage() {
     link.download = 'nicknameqaq-bookmarks.json'
     link.click()
     URL.revokeObjectURL(url)
-    setNotice('已导出全部收藏夹 JSON 备份。')
   }
 
   function handleImportJson(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file || !canEdit) return
+    if (!file || !canEdit || !supabase) return
+    const client = supabase
     const reader = new FileReader()
     reader.onload = async () => {
       try {
@@ -281,7 +246,7 @@ function BookmarksPage() {
           .map(item => ({
             name: String(item.name).trim(),
             url: normalizeUrl(String(item.url)),
-            description: typeof item.description === 'string' ? item.description.trim() : '导入的收藏网站。',
+            description: typeof item.description === 'string' ? item.description.trim() : '常用网站收藏。',
             category: isValidCategory(item.category) ? item.category : ('dev' as BookmarkCategoryId),
             tags: Array.isArray(item.tags) ? item.tags.map(String).slice(0, 5) : ['导入'],
             pinned: Boolean(item.pinned),
@@ -289,40 +254,24 @@ function BookmarksPage() {
           .filter(item => item.name && item.url)
 
         if (!validRows.length) {
-          setNotice('未在文件中识别到有效的网站记录。')
+          setNotice('未识别到有效记录。')
           return
         }
 
-        if (storageMode === 'cloud' && supabase) {
-          setBusy(true)
-          const { error } = await supabase.from('site_bookmarks').insert(validRows)
-          setBusy(false)
-          if (error) {
-            setNotice(`导入云端失败：${error.message}`)
-            return
-          }
-          await loadFromCloud()
-        } else {
-          const withIds: BookmarkItem[] = validRows.map(item => ({
-            id: `bm-${crypto.randomUUID()}`,
-            ...item,
-          }))
-          setBookmarks(prev => [...withIds, ...prev])
+        setBusy(true)
+        const { error } = await client.from('site_bookmarks').insert(validRows)
+        setBusy(false)
+        if (error) {
+          setNotice(`导入失败：${error.message}`)
+          return
         }
-        setNotice(`成功导入 ${validRows.length} 个网站。`)
+        await loadFromCloud()
+        setNotice(`已导入 ${validRows.length} 个网站。`)
       } catch (err) {
         setNotice(`导入失败：${err instanceof Error ? err.message : 'JSON 解析错误'}`)
       }
     }
     reader.readAsText(file)
-  }
-
-  function resetLocalDefaults() {
-    if (storageMode !== 'local') return
-    if (!window.confirm('恢复为初始默认网站清单？当前本地新增或修改将会被覆盖。')) return
-    setBookmarks(DEFAULT_BOOKMARKS)
-    setDraft(null)
-    setNotice('已恢复初始默认网站清单。')
   }
 
   return (
@@ -332,17 +281,11 @@ function BookmarksPage() {
           <h1 id="bookmarks-title">收藏夹<em>.</em></h1>
         </header>
 
-        <OwnerAuthBar
-          storageMode={storageMode}
-          cloudTableHint="site_bookmarks"
-          extraAction={
-            storageMode === 'local' ? (
-              <button type="button" className="owner-bar-link" onClick={resetLocalDefaults}>
-                恢复默认
-              </button>
-            ) : undefined
-          }
-        />
+        {isOwner && !dbReady && (
+          <div className="bookmarks-alert" role="status">
+            <span>数据库表尚未初始化，请在 Supabase SQL Editor 中执行 supabase/database.sql 后刷新。</span>
+          </div>
+        )}
 
         {notice && (
           <div className="bookmarks-alert" role="status">
@@ -377,8 +320,8 @@ function BookmarksPage() {
                 aria-label="搜索收藏网站"
               />
             </div>
-            <div className="bookmarks-toolbar-actions">
-              {canEdit && (
+            {canEdit && (
+              <div className="bookmarks-toolbar-actions">
                 <button
                   type="button"
                   className="bookmarks-primary"
@@ -387,41 +330,37 @@ function BookmarksPage() {
                 >
                   {draft ? '收起' : '＋ 添加'}
                 </button>
-              )}
-              {canEdit && (
-                <>
-                  <button
-                    type="button"
-                    className="bookmarks-ghost"
-                    onClick={() => importInputRef.current?.click()}
-                    disabled={busy}
-                  >
-                    导入
-                  </button>
-                  <input
-                    ref={importInputRef}
-                    type="file"
-                    accept="application/json,.json"
-                    onChange={handleImportJson}
-                    hidden
-                  />
-                </>
-              )}
-              <button type="button" className="bookmarks-ghost" onClick={exportJson}>
-                导出
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="bookmarks-ghost"
+                  onClick={() => importInputRef.current?.click()}
+                  disabled={busy}
+                >
+                  导入
+                </button>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleImportJson}
+                  hidden
+                />
+                <button type="button" className="bookmarks-ghost" onClick={exportJson}>
+                  导出
+                </button>
+              </div>
+            )}
           </div>
 
           {draft && canEdit && (
             <form className="bookmarks-editor" onSubmit={saveDraft}>
               <div className="bookmarks-editor-head">
-                <strong>{draft.id ? '编辑收藏网站' : '添加常用网站'}</strong>
+                <strong>{draft.id ? '编辑网站' : '添加网站'}</strong>
                 <button type="button" onClick={() => setDraft(null)} aria-label="关闭表单">×</button>
               </div>
               <div className="bookmarks-editor-grid">
                 <label>
-                  网站名称
+                  名称
                   <input
                     value={draft.name}
                     onChange={event => setDraft({ ...draft, name: event.target.value })}
@@ -431,7 +370,7 @@ function BookmarksPage() {
                   />
                 </label>
                 <label>
-                  网站地址
+                  网址
                   <input
                     value={draft.url}
                     onChange={event => setDraft({ ...draft, url: event.target.value })}
@@ -440,7 +379,7 @@ function BookmarksPage() {
                   />
                 </label>
                 <label>
-                  所属分类
+                  分类
                   <select
                     value={draft.category}
                     onChange={event => setDraft({ ...draft, category: event.target.value as BookmarkCategoryId })}
@@ -455,16 +394,16 @@ function BookmarksPage() {
                   <input
                     value={draft.tagsText}
                     onChange={event => setDraft({ ...draft, tagsText: event.target.value })}
-                    placeholder="笔记 协作 效率"
+                    placeholder="笔记 协作"
                     maxLength={60}
                   />
                 </label>
                 <label className="bookmarks-editor-wide">
-                  一句话简介
+                  简介
                   <input
                     value={draft.description}
                     onChange={event => setDraft({ ...draft, description: event.target.value })}
-                    placeholder="记录这个网站的用途…"
+                    placeholder="一句话描述用途…"
                     maxLength={120}
                   />
                 </label>
@@ -476,10 +415,10 @@ function BookmarksPage() {
                     checked={draft.pinned}
                     onChange={event => setDraft({ ...draft, pinned: event.target.checked })}
                   />
-                  <span>同时置顶到「常用速达」栏</span>
+                  <span>置顶到「常用」</span>
                 </label>
                 <button type="submit" className="bookmarks-primary" disabled={busy}>
-                  {draft.id ? '保存修改 →' : '保存到收藏夹 →'}
+                  保存
                 </button>
               </div>
             </form>
@@ -516,13 +455,13 @@ function BookmarksPage() {
 
           <div className="bookmarks-body">
             {loading ? (
-              <p className="bookmarks-empty">正在读取收藏夹数据…</p>
+              <p className="bookmarks-empty">加载中…</p>
             ) : filtered.length === 0 ? (
               <div className="bookmarks-empty">
-                <p>{bookmarks.length === 0 ? '收藏夹还没有网站。' : '没有找到匹配的网站，试试换个关键词或切换分类。'}</p>
-                {bookmarks.length === 0 && storageMode === 'cloud' && isOwner && (
+                <p>{bookmarks.length === 0 ? '暂无收藏' : '没有匹配结果'}</p>
+                {bookmarks.length === 0 && canEdit && (
                   <button type="button" className="bookmarks-primary" onClick={() => void seedCloudBookmarks()} disabled={busy}>
-                    一键导入默认常用网站
+                    导入默认数据
                   </button>
                 )}
               </div>
@@ -544,7 +483,7 @@ function BookmarksPage() {
                               type="button"
                               className={`bookmark-op${item.pinned ? ' is-pinned' : ''}`}
                               onClick={() => void togglePin(item)}
-                              title={item.pinned ? '取消置顶' : '置顶到速达栏'}
+                              title={item.pinned ? '取消置顶' : '置顶'}
                             >
                               {item.pinned ? '★' : '☆'}
                             </button>

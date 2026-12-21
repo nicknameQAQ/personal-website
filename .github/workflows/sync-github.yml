@@ -1,0 +1,30 @@
+name: Sync GitHub Snapshot to Supabase
+
+on:
+  schedule:
+    # 每 6 小时自动同步一次（UTC 0:15 / 6:15 / 12:15 / 18:15）
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync GitHub profile & repos to Supabase
+        env:
+          GITHUB_USERNAME: nicknameQAQ
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: node scripts/sync-github.mjs

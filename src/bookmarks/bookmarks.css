@@ -1,4 +1,4 @@
-.bookmarks-page { min-height: calc(100vh - 140px); padding-bottom: 64px; background: #f3f2ee; color: #111115; }
+.bookmarks-page { min-height: calc(100vh - 156px); padding-bottom: 64px; background: #e9e8e3; color: #111115; }
 .bookmarks-shell { padding-top: 40px; }
 .bookmarks-hero { padding-bottom: 24px; }
 .bookmarks-hero h1 { margin: 0; font-size: clamp(32px, 4vw, 48px); line-height: 1.15; letter-spacing: -1.5px; }
