@@ -212,6 +212,7 @@ alter table public.github_snapshot enable row level security;
 revoke all on public.github_snapshot from anon, authenticated;
 grant select on public.github_snapshot to anon, authenticated;
 grant insert, update on public.github_snapshot to authenticated;
+grant select, insert, update on public.github_snapshot to service_role;
 
 drop policy if exists "github snapshot public read" on public.github_snapshot;
 create policy "github snapshot public read" on public.github_snapshot
