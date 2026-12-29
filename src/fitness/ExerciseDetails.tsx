@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { getExerciseMediaUrl, type Exercise } from './data'
-import { EXERCISE_DATASET_DEMOS, exerciseDemoCredits, exercisePresetsById, exercisePresetsByName } from './exercisePresets'
-
-const localDemoFiles = new Set(__FITNESS_LOCAL_DEMO_FILES__)
+import { exercisePresetsById, exercisePresetsByName } from './exercisePresets'
 
 function getExerciseDemo(exercise: Exercise) {
   const preset = exercise.presetId ? exercisePresetsById.get(exercise.presetId) : exercisePresetsByName.get(exercise.name.trim())
-  const localDemoUrl = import.meta.env.DEV && preset && localDemoFiles.has(preset.datasetDemoFile)
-    ? `/fitness-media.local/${preset.datasetDemoFile}`
-    : undefined
-  const mediaUrl = getExerciseMediaUrl(exercise.mediaUrl) ?? localDemoUrl ?? preset?.demo?.url
+  const customMediaUrl = getExerciseMediaUrl(exercise.mediaUrl)
+  const mediaUrl = customMediaUrl ?? preset?.demo.url
   return {
     mediaUrl,
-    isLocalDemo: Boolean(localDemoUrl && mediaUrl === localDemoUrl),
-    datasetDemoUrl: preset ? EXERCISE_DATASET_DEMOS + preset.datasetDemoFile : undefined,
+    isDatasetDemo: Boolean(!customMediaUrl && preset && mediaUrl === preset.demo.url),
+    datasetDemoUrl: preset?.demo.sourceUrl,
   }
 }
 
@@ -59,8 +55,7 @@ export function ExerciseDetails({ exercise, onClose }: { exercise: Exercise | nu
     if (!exercise && dialog?.open) dialog.close()
   }, [exercise])
 
-  const { mediaUrl, isLocalDemo, datasetDemoUrl } = exercise ? getExerciseDemo(exercise) : {}
-  const credit = mediaUrl ? exerciseDemoCredits.get(mediaUrl.split(/[?#]/, 1)[0]) : undefined
+  const { mediaUrl, isDatasetDemo, datasetDemoUrl } = exercise ? getExerciseDemo(exercise) : {}
 
   return (
     <dialog ref={dialogRef} className="fitness-exercise-dialog" aria-labelledby="fitness-exercise-title"
@@ -79,22 +74,12 @@ export function ExerciseDetails({ exercise, onClose }: { exercise: Exercise | nu
         </dl>
         {mediaUrl && <figure className="fitness-exercise-demo">
           <ExerciseMedia key={mediaUrl} url={mediaUrl} name={exercise.name} />
-          {isLocalDemo && datasetDemoUrl && <figcaption className="fitness-exercise-credit">
+          {isDatasetDemo && datasetDemoUrl && <figcaption className="fitness-exercise-credit">
             <a href="https://gymvisual.com/" target="_blank" rel="noopener noreferrer">© Gym visual</a>
             {' · '}<a href={datasetDemoUrl} target="_blank" rel="noopener noreferrer">原始文件</a>
-            {' · 本机预览'}
-          </figcaption>}
-          {credit && <figcaption className="fitness-exercise-credit">
-            <a href={credit.sourceUrl} target="_blank" rel="noopener noreferrer">{credit.title}</a>
-            {' · '}{credit.author}{' · '}
-            {credit.licenseUrl
-              ? <a href={credit.licenseUrl} target="_blank" rel="noopener noreferrer">{credit.license}</a>
-              : credit.license}
-            {credit.changes && ` · ${credit.changes}`}
           </figcaption>}
         </figure>}
         {exercise.tips && <div className="fitness-exercise-tips"><h3>动作要领</h3><p>{exercise.tips}</p></div>}
-        {datasetDemoUrl && <a className="fitness-dataset-demo-link" href={datasetDemoUrl} target="_blank" rel="noopener noreferrer">在原仓库查看演示 ↗</a>}
       </div>}
     </dialog>
   )
